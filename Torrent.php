@@ -2,7 +2,7 @@
 /**
  * Torrent.
  *
- * PHP version 5.2+ (with cURL extention enabled)
+ * PHP version 8.2+ (with cURL extention enabled)
  *
  * Torrent RW PHP Class - http://github.com/adriengibrat/torrent-rw
  *
@@ -34,18 +34,25 @@
  * echo '<br>source: ',
  * $torrent;
  *
- * // get magnet link
- * $torrent->magnet(); // use $torrent->magnet( false ); to get non html encoded ampersand
+ * // get magnet link (hybrid: v1 + v2)
+ * $torrent->magnet(); // use $torrent->magnet( false ); for a raw URL
+ *
+ * // get a legacy-compatible v1 magnet (for example, rTorrent 0.9.8)
+ * $torrent->magnet_v1(); // use $torrent->magnet_v1( false ); for a raw URL
  *
  * // create torrent
- * $torrent = new Torrent( array( 'test.mp3', 'test.jpg' ), 'http://torrent.tracker/annonce' );
- * $torrent->save('test.torrent'); // save to disk
+ * $torrent = new Torrent( array( 'test.mp3', 'test.jpg' ), 'http://torrent.tracker/announce' );
+ * $torrent->save('test.torrent'); // save a v1 torrent (default)
+ *
+ * // create a hybrid v1+v2 torrent (piece length is still specified in KiB)
+ * $torrent = new Torrent( './my-folder', 'http://torrent.tracker/announce', 256, true );
+ * $torrent->save('hybrid.torrent');
  *
  * // modify torrent
- * $torrent->announce('http://alternate-torrent.tracker/annonce'); // add a tracker
+ * $torrent->announce('http://alternate-torrent.tracker/announce'); // add a tracker
  * $torrent->announce(false); // reset announce trackers
- * $torrent->announce(array('http://torrent.tracker/annonce', 'http://alternate-torrent.tracker/annonce')); // set tracker(s), it also works with a 'one tracker' array...
- * $torrent->announce(array(array('http://torrent.tracker/annonce', 'http://alternate-torrent.tracker/annonce'), 'http://another-torrent.tracker/annonce')); // set tiered trackers
+ * $torrent->announce(array('http://torrent.tracker/announce', 'http://alternate-torrent.tracker/announce')); // set tracker(s), it also works with a 'one tracker' array...
+ * $torrent->announce(array(array('http://torrent.tracker/announce', 'http://alternate-torrent.tracker/announce'), 'http://another-torrent.tracker/announce')); // set tiered trackers
  * $torrent->comment('hello world');
  * $torrent->name('test torrent');
  * $torrent->is_private(true);
@@ -63,12 +70,13 @@
  *
  * @author   Adrien Gibrat <adrien.gibrat@gmail.com>
  * @tester   Jeong, Anton, dokcharlie, official testers ;) Thanks for your precious feedback
- * @copyleft 2010 - Just use it!
+ * @copyleft 2026 - Just use it!
  *
  * @license  http://www.gnu.org/licenses/gpl.html GNU General Public License version 3
  *
- * @version  0.0.3
+ * @version  0.0.4
  */
+// BitTorrent metainfo is stored separately to avoid PHP 8.2+ dynamic properties.
 class Torrent
 {
     /**
@@ -83,6 +91,14 @@ class Torrent
 
     /** @var string|null Original bencoded info dictionary (when reading a torrent) */
     protected $raw_info = null;
+
+    /**
+     * All top-level BitTorrent metainfo fields (announce, info, created by, etc.).
+     * Keeping them here avoids creating PHP dynamic properties.
+     *
+     * @var array
+     */
+    protected $metainfo = [];
 
     /** Read and decode torrent file/data OR build a torrent from source folder/file(s)
      * Supported signatures:
@@ -99,27 +115,85 @@ class Torrent
      *
      * @param string|array torrent to read or source folder/file(s) (optional, to get an instance)
      * @param string|array announce url or meta informations (optional)
-     * @param int piece length (optional)
+     * @param int piece length in KiB (optional)
+     * @param bool|string $hybrid false or 'v1' for a pure v1 torrent; true or 'hybrid' for v1+v2
      */
-    public function __construct($data = null, $meta = [], $piece_length = 256)
+    public function __construct($data = null, $meta = [], $piece_length = 256, $hybrid = false)
     {
         if (is_null($data)) {
             return false;
         }
+
+        // Keep backward compatibility with the previous boolean argument while
+        // allowing an explicit format selector: 'v1' or 'hybrid'.
+        if (is_string($hybrid)) {
+            $format = strtolower(trim($hybrid));
+            if ($format !== 'v1' && $format !== 'hybrid') {
+                return self::set_error(new Exception("Invalid torrent format, use 'v1' or 'hybrid'"));
+            }
+            $hybrid = ($format === 'hybrid');
+        } elseif (!is_bool($hybrid)) {
+            return self::set_error(new Exception("Invalid torrent format, use false/'v1' or true/'hybrid'"));
+        }
         if ($piece_length < 32 || $piece_length > 4096) {
             return self::set_error(new Exception('Invalid piece length, must be between 32 and 4096'));
         }
-        if (is_string($meta)) {
+        if ($hybrid && (($piece_length & ($piece_length - 1)) !== 0)) {
+            return self::set_error(new Exception('Hybrid torrents require a power-of-two piece length in KiB (for example 32, 64, 128 or 256)'));
+        }
+        // A flat tracker list passed as the second argument is not metadata:
+        // normalize it through announce() so it is serialized as announce/announce-list.
+        $tracker_list = null;
+        if (is_array($meta) && self::is_list($meta) && !empty($meta)) {
+            $tracker_list = $meta;
+            $meta = [];
+        } elseif (is_string($meta)) {
             $meta = ['announce' => $meta];
         }
-        if ($this->build($data, $piece_length * 1024)) {
+        if ($hybrid) {
+            if (!$this->build_hybrid($data, $piece_length * 1024)) {
+                return;
+            }
+            $this->touch();
+        } elseif ($this->build($data, $piece_length * 1024)) {
             $this->touch();
         } else {
             $meta = array_merge($meta, $this->decode($data));
         }
         foreach ($meta as $key => $value) {
-            $this->{trim($key)} = $value;
+            $this->metainfo[trim($key)] = $value;
         }
+        if ($tracker_list !== null) {
+            $this->announce($tracker_list);
+        }
+    }
+
+    /**
+     * Read a BitTorrent metainfo field as if it were an object property.
+     * This preserves compatibility with existing accesses such as
+     * $this->announce and $this->{'created by'} without dynamic properties.
+     */
+    public function __get($name)
+    {
+        return array_key_exists($name, $this->metainfo) ? $this->metainfo[$name] : null;
+    }
+
+    /** Store a BitTorrent metainfo field without creating a dynamic property. */
+    public function __set($name, $value)
+    {
+        $this->metainfo[$name] = $value;
+    }
+
+    /** Preserve isset() behavior for metainfo fields. */
+    public function __isset($name)
+    {
+        return isset($this->metainfo[$name]);
+    }
+
+    /** Preserve unset() behavior for metainfo fields. */
+    public function __unset($name)
+    {
+        unset($this->metainfo[$name]);
     }
 
     /** Convert the current Torrent instance in torrent format
@@ -306,12 +380,7 @@ class Torrent
         }
 
         $raw_info = $this->get_raw_info();
-
-        if ($raw_info === '') {
-            return null;
-        }
-
-        return sha1($raw_info);
+        return $raw_info === '' ? null : sha1($raw_info);
     }
 
     /** Return the BitTorrent v2 info-hash (SHA-256), or null for v1 torrents. */
@@ -321,7 +390,8 @@ class Torrent
             return null;
         }
 
-        return hash('sha256', $this->get_raw_info());
+        $raw_info = $this->get_raw_info();
+        return $raw_info === '' ? null : hash('sha256', $raw_info);
     }
 
     /** Return the 40-character value displayed by Deluge in the supplied example. */
@@ -348,16 +418,12 @@ class Torrent
     /** Return original info bytes when available, otherwise bencode info. */
     private function get_raw_info()
     {
-        // Use original bytes only when they are not empty.
         if (is_string($this->raw_info) && $this->raw_info !== '') {
             return $this->raw_info;
         }
-
-        // For newly created torrents, encode the info dictionary.
         if (isset($this->info) && is_array($this->info)) {
             return self::encode($this->info);
         }
-
         return '';
     }
 
@@ -565,6 +631,34 @@ class Torrent
         return 'magnet:?' . implode($ampersand, $params);
     }
 
+    /**
+     * Get a v1-only magnet link for clients that do not understand BitTorrent v2
+     * magnet topics (for example, older rTorrent versions).
+     *
+     * @param bool $html HTML-encode ampersands, default true
+     * @return string magnet link, or an empty string when the torrent has no v1 hash
+     */
+    public function magnet_v1($html = true)
+    {
+        $v1 = $this->hash_info();
+        if ($v1 === null || $v1 === '') {
+            return '';
+        }
+
+        $ampersand = $html ? '&amp;' : '&';
+        $params = [
+            'xt=urn:btih:' . $v1,
+            'dn=' . rawurlencode((string) $this->name()),
+            'xl=' . (int) $this->size(),
+        ];
+
+        foreach (self::untier($this->announce()) as $tracker) {
+            $params[] = 'tr=' . rawurlencode($tracker);
+        }
+
+        return 'magnet:?' . implode($ampersand, $params);
+    }
+
     /**** Encode BitTorrent ****/
 
     /** Encode torrent data
@@ -580,7 +674,12 @@ class Torrent
             case 'double':
                 return self::encode_integer($mixed);
             case 'object':
-                $mixed = get_object_vars($mixed);
+                if ($mixed instanceof self) {
+                    // Serialize only the actual top-level torrent metainfo.
+                    $mixed = $mixed->metainfo;
+                } else {
+                    $mixed = get_object_vars($mixed);
+                }
                 // no break
             case 'array':
                 return self::encode_array($mixed);
@@ -910,6 +1009,304 @@ class Torrent
         } else {
             return false;
         }
+    }
+
+    /**
+     * Build a hybrid v1+v2 torrent from local files or a local directory.
+     * The piece length argument is in bytes.
+     */
+    private function build_hybrid($data, $piece_length)
+    {
+        if ($piece_length < 16384 || ($piece_length & ($piece_length - 1)) !== 0) {
+            self::set_error(new Exception('Invalid hybrid piece length: it must be a power of two and at least 16 KiB'));
+            return false;
+        }
+
+        $sources = [];
+        $name = '';
+        $single = false;
+
+        if (is_string($data) && is_dir($data)) {
+            $root = realpath($data);
+            $name = basename($root);
+            foreach (self::scandir($root) as $file) {
+                $relative = ltrim(substr(str_replace('\\', '/', realpath($file)), strlen(rtrim(str_replace('\\', '/', $root), '/'))), '/');
+                if ($relative !== '') {
+                    $sources[] = ['file' => realpath($file), 'path' => explode('/', $relative)];
+                }
+            }
+        } elseif (is_string($data) && is_file($data)) {
+            $file = realpath($data);
+            $name = basename($file);
+            $single = true;
+            $sources[] = ['file' => $file, 'path' => [$name]];
+        } elseif (is_array($data) && self::is_list($data) && count($data)) {
+            $files = [];
+            foreach ($data as $file) {
+                $real = is_string($file) ? realpath($file) : false;
+                if (!$real || !is_file($real)) {
+                    self::set_error(new Exception('Hybrid torrent source is not a readable local file: ' . (string) $file));
+                    return false;
+                }
+                $files[] = str_replace('\\', '/', $real);
+            }
+            $directories = array_map(function ($file) {
+                return explode('/', trim(dirname($file), '/'));
+            }, $files);
+            $common = call_user_func_array('array_intersect_assoc', $directories);
+            $common = array_values($common ?: []);
+            $name = count($common) ? end($common) : 'torrent';
+            foreach ($files as $file) {
+                $parts = explode('/', trim($file, '/'));
+                if (!$common) {
+                    $relative = [basename(dirname($file)), basename($file)];
+                } else {
+                    $relative = array_slice($parts, count($common));
+                }
+                $sources[] = ['file' => $file, 'path' => $relative ?: [basename($file)]];
+            }
+        } else {
+            self::set_error(new Exception('Hybrid torrent creation currently supports local files, folders and lists of local files only'));
+            return false;
+        }
+
+        if (!$sources) {
+            self::set_error(new Exception('No files found to create the hybrid torrent'));
+            return false;
+        }
+
+        // The v1 file list and v2 file tree must describe files in the same order.
+        usort($sources, function ($a, $b) {
+            $left = $a['path'];
+            $right = $b['path'];
+            $limit = min(count($left), count($right));
+            for ($i = 0; $i < $limit; ++$i) {
+                $comparison = strcmp($left[$i], $right[$i]);
+                if ($comparison !== 0) {
+                    return $comparison;
+                }
+            }
+            return count($left) <=> count($right);
+        });
+
+        $info = [
+            'name' => (string) $name,
+            'piece length' => (int) $piece_length,
+            'meta version' => 2,
+        ];
+        $file_tree = [];
+        $piece_layers = [];
+        $v1_files = [];
+        $v1_pieces = '';
+        $piece_buffer = '';
+        $total_offset = 0;
+        $last_index = count($sources) - 1;
+
+        foreach ($sources as $index => $source) {
+            $file = $source['file'];
+            $relative = array_values(array_filter($source['path'], 'strlen'));
+            if (!$relative || !is_readable($file)) {
+                self::set_error(new Exception('Invalid or unreadable hybrid torrent path: ' . $file));
+                return false;
+            }
+            $size = (int) filesize($file);
+            $v2 = $this->hash_v2_file($file, $piece_length, $size);
+            if ($v2 === false) {
+                return false;
+            }
+
+            // Insert this file into the BEP 52 file tree.
+            $node =& $file_tree;
+            foreach ($relative as $component) {
+                if (!isset($node[$component])) {
+                    $node[$component] = [];
+                }
+                if (!is_array($node[$component])) {
+                    self::set_error(new Exception('Conflicting file and directory names in hybrid file tree'));
+                    return false;
+                }
+                $node =& $node[$component];
+            }
+            $leaf = ['length' => $size];
+            if ($size > 0) {
+                $leaf['pieces root'] = $v2['root'];
+            }
+            $node[''] = $leaf;
+            unset($node);
+
+            if ($size > $piece_length) {
+                $piece_layers[$v2['root']] = $v2['layer'];
+            }
+
+            if (!$single) {
+                $v1_files[] = ['length' => $size, 'path' => $relative];
+            }
+
+            // Append file bytes to the v1 SHA-1 piece stream.
+            $handle = @fopen($file, 'rb');
+            if (!$handle) {
+                self::set_error(new Exception('Failed to open hybrid source file: ' . $file));
+                return false;
+            }
+            while (!feof($handle)) {
+                $need = $piece_length - strlen($piece_buffer);
+                $chunk = fread($handle, min(1048576, $need));
+                if ($chunk === false) {
+                    fclose($handle);
+                    self::set_error(new Exception('Error reading hybrid source file: ' . $file));
+                    return false;
+                }
+                if ($chunk === '') {
+                    break;
+                }
+                $piece_buffer .= $chunk;
+                if (strlen($piece_buffer) === $piece_length) {
+                    $v1_pieces .= sha1($piece_buffer, true);
+                    $piece_buffer = '';
+                }
+            }
+            fclose($handle);
+            $total_offset += $size;
+
+            // BEP 47 padding aligns every following non-empty file to a v1 piece boundary.
+            if (!$single && $index < $last_index) {
+                $padding = ($piece_length - ($size % $piece_length)) % $piece_length;
+                if ($padding > 0) {
+                    $remaining = $padding;
+                    while ($remaining > 0) {
+                        $take = min($remaining, $piece_length - strlen($piece_buffer));
+                        $piece_buffer .= str_repeat("\0", $take);
+                        $remaining -= $take;
+                        if (strlen($piece_buffer) === $piece_length) {
+                            $v1_pieces .= sha1($piece_buffer, true);
+                            $piece_buffer = '';
+                        }
+                    }
+                    $v1_files[] = [
+                        'attr' => 'p',
+                        'length' => $padding,
+                        'path' => ['.pad', (string) $total_offset],
+                    ];
+                    $total_offset += $padding;
+                }
+            }
+        }
+
+        if ($piece_buffer !== '') {
+            $v1_pieces .= sha1($piece_buffer, true);
+        }
+
+        $info['file tree'] = $file_tree;
+        if ($single) {
+            $info['length'] = (int) filesize($sources[0]['file']);
+            $info['pieces'] = $v1_pieces;
+        } else {
+            $info['files'] = $v1_files;
+            $info['pieces'] = $v1_pieces;
+        }
+
+        $this->info = $info;
+        if ($piece_layers) {
+            $this->{'piece layers'} = $piece_layers;
+        } else {
+            unset($this->{'piece layers'});
+        }
+        $this->raw_info = null;
+        return true;
+    }
+
+    /** Build the BEP 52 Merkle root and optional piece layer for one file. */
+    private function hash_v2_file($file, $piece_length, $expected_size)
+    {
+        if ($expected_size === 0) {
+            return ['root' => null, 'layer' => ''];
+        }
+
+        $block_size = 16384;
+        $blocks_per_piece = (int) ($piece_length / $block_size);
+        $zero_hash = str_repeat("\0", 32);
+
+        $handle = @fopen($file, 'rb');
+        if (!$handle) {
+            self::set_error(new Exception('Failed to open file for SHA-256 hashing: ' . $file));
+            return false;
+        }
+
+        $piece_roots = [];
+        $leaf_hashes = [];
+        while (!feof($handle)) {
+            $block = fread($handle, $block_size);
+            if ($block === false) {
+                fclose($handle);
+                self::set_error(new Exception('Error reading file for SHA-256 hashing: ' . $file));
+                return false;
+            }
+            if ($block === '') {
+                break;
+            }
+
+            $leaf_hashes[] = hash('sha256', $block, true);
+            if (count($leaf_hashes) === $blocks_per_piece) {
+                $piece_roots[] = self::merkle_root($leaf_hashes);
+                $leaf_hashes = [];
+            }
+        }
+        fclose($handle);
+
+        if ($leaf_hashes) {
+            while (count($leaf_hashes) < $blocks_per_piece) {
+                $leaf_hashes[] = $zero_hash;
+            }
+            $piece_roots[] = self::merkle_root($leaf_hashes);
+        }
+
+        if (!$piece_roots) {
+            return ['root' => null, 'layer' => ''];
+        }
+
+        if ($expected_size > $piece_length) {
+            // BEP 52: pad missing piece-layer entries with the zero subtree
+            // representing one complete piece (not with 32 zero bytes).
+            $zero_piece_hashes = array_fill(0, $blocks_per_piece, $zero_hash);
+            $zero_piece_hash = self::merkle_root($zero_piece_hashes);
+            $root = self::merkle_root($piece_roots, $zero_piece_hash);
+
+            return ['root' => $root, 'layer' => implode('', $piece_roots)];
+        }
+
+        return ['root' => $piece_roots[0], 'layer' => ''];
+    }
+
+    /** Merkle root from binary SHA-256 hashes, padding with the zero hash for this tree level. */
+    private static function merkle_root($hashes, $zero_hash = null)
+    {
+        $count = count($hashes);
+        if ($count === 0) {
+            return $zero_hash === null ? str_repeat("\0", 32) : $zero_hash;
+        }
+
+        if ($zero_hash === null) {
+            $zero_hash = str_repeat("\0", 32);
+        }
+
+        $target = 1;
+        while ($target < $count) {
+            $target <<= 1;
+        }
+
+        while (count($hashes) < $target) {
+            $hashes[] = $zero_hash;
+        }
+
+        while (count($hashes) > 1) {
+            $next = [];
+            for ($i = 0, $n = count($hashes); $i < $n; $i += 2) {
+                $next[] = hash('sha256', $hashes[$i] . $hashes[$i + 1], true);
+            }
+            $hashes = $next;
+        }
+
+        return $hashes[0];
     }
 
     /** Set torrent creator and creation date
